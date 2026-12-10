@@ -13,6 +13,10 @@
 #include <BluetoothSerial.h>
 #include <Bit_Utils.h>
 #include <WebServer.h>
+#include <esp_netif.h>
+#include <esp_netif_net_stack.h>
+#include <lwip/etharp.h>
+#include <lwip/tcpip.h>
 #ifdef ENABLE_OTA
 #include <ArduinoOTA.h>
 #endif
@@ -688,6 +692,51 @@ void Send_Out_Q_State(String Context) {
 #pragma endregion Varie
 
 #pragma region UDP_SETUP receive
+// Discovery e comandi arrivano solo dall'interfaccia STA (l'AP serve per OTA e config HTTP)
+static struct netif *active_lwip_netif() {
+  esp_netif_t *h = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  return h ? static_cast<struct netif *>(esp_netif_get_netif_impl(h)) : nullptr;
+}
+
+static bool arp_is_resolved(uint32_t addr) {
+  bool found = false;
+  LOCK_TCPIP_CORE();
+  for (size_t i = 0; i < ARP_TABLE_SIZE && !found; i++) {
+    ip4_addr_t *ip = nullptr;
+    struct netif *nif = nullptr;
+    struct eth_addr *eth = nullptr;
+    found = etharp_get_entry(i, &ip, &nif, &eth) != 0 && ip->addr == addr;
+  }
+  UNLOCK_TCPIP_CORE();
+  return found;
+}
+
+static void arp_request(uint32_t addr) {
+  struct netif *nif = active_lwip_netif();
+  if (!nif) return;
+  ip4_addr_t target;
+  target.addr = addr;
+  LOCK_TCPIP_CORE();
+  etharp_request(nif, &target);
+  UNLOCK_TCPIP_CORE();
+}
+
+// Risposta unicast se il mittente e' in tabella ARP, altrimenti broadcast + richiesta ARP
+static void udp_setup_reply(const String &tx) {
+  IPAddress dest = udp_setup.remoteIP();
+  uint32_t addr = (uint32_t)dest;
+  bool unicast = arp_is_resolved(addr);
+  if (!unicast) {
+    dest = _WiFi.Broadcast_IP();
+    arp_request(addr);
+  }
+  size_t lx = tx.length() + 1;
+  udp_setup.beginPacket(dest, udp_setup_port);
+  udp_setup.write((const uint8_t *)tx.c_str(), lx);
+  udp_setup.endPacket();
+  log_add(unicast ? "Risposta unicast\n" : "ARP assente: risposta broadcast + richiesta ARP\n");
+}
+
 void udp_setup_receive() {
   int packet_size = udp_setup.parsePacket();
 
@@ -736,11 +785,7 @@ void udp_setup_receive() {
         tx.concat(String(Board_Config.boardVersion));
         tx.concat(">");
 
-        size_t lx = tx.length() + 1; 
-
-        udp_setup.beginPacket(udp_setup.remoteIP(), udp_setup_port);
-        udp_setup.write((const uint8_t *)tx.c_str(), lx); 
-        udp_setup.endPacket();
+        udp_setup_reply(tx);
 
         log_add("Ho inviato a "); log_add(udp_setup.remoteIP().toString());
         log_add(": "); log_add(tx); log_add("\n");
@@ -774,10 +819,7 @@ void udp_setup_receive() {
 
         tx.concat(">");
 
-        size_t lx = tx.length() + 1;
-        udp_setup.beginPacket(udp_setup.remoteIP(), udp_setup_port);
-        udp_setup.write((const uint8_t *)tx.c_str(), lx);
-        udp_setup.endPacket();
+        udp_setup_reply(tx);
 
         log_add("Ho inviato: "); log_add(tx); log_add("\n");
       }
@@ -874,11 +916,7 @@ void udp_setup_receive() {
         EEPROM_Write();
 
         String tx = "<03&>";
-        size_t lx = tx.length() + 1; 
-        
-        udp_setup.beginPacket(udp_setup.remoteIP(), udp_setup_port);
-        udp_setup.write((const uint8_t *)tx.c_str(), lx);
-        udp_setup.endPacket();
+        udp_setup_reply(tx);
         
         log_add("Inviato feedback di SAVE\n");
       }
